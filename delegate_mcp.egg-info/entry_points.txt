@@ -1,0 +1,2 @@
+[console_scripts]
+delegate-mcp = delegate_mcp.server:main
