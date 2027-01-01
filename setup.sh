@@ -253,7 +253,7 @@ SRV_CMD="$(ps -o cmd= -p "$PID" 2>/dev/null || true)"
 echo
 echo "=== ready ==="
 echo "url:       http://127.0.0.1:$PORT/<secret>/mcp"
-echo "retrieve it with: sudo cat /etc/delegate-mcp/secret"
+echo "secret:    (not shown) get it with: sudo cat $SECRET_FILE"
 echo "server:    user=$SRV_USER pid=$PID cmd=$SRV_CMD"
 echo "log:       $LOGDIR/server.log"
 echo "pid file:  $RUNDIR/server.pid"
