@@ -70,7 +70,7 @@ FastMCP API — `mcp` 2.x renamed it to `MCPServer`.)
 | `project_root` | Project the leader reads and jobs run in. **Must be a git repository with at least one commit.** Relative paths resolve against the config file's directory. |
 | `worker_model` | Default opencode model, `provider/model` (e.g. `ollama/qwen2.5:7b-instruct-q4_K_M`). Overridable per job via `model=`. |
 | `task_timeout_s` | Worker **and** acceptance timeout (default 900). |
-| `port` | Listen port on 127.0.0.1 (default 8000). |
+| `port` | Listen port on 127.0.0.1 (default 8010). |
 | `allowed_acceptance_prefixes` | e.g. `["pytest", "python -m pytest"]`. An acceptance command whose argv doesn't start with one of these fails the job without being executed. |
 
 ### 3. Set the secret and start
@@ -99,13 +99,13 @@ npx @modelcontextprotocol/inspector
 ```
 
 Open <http://localhost:6274>, pick transport **Streamable HTTP**, enter
-`http://127.0.0.1:8000/$MCP_SECRET/mcp` (the literal secret), Connect.
+`http://127.0.0.1:8010/$MCP_SECRET/mcp` (the literal secret), Connect.
 
 **MCP inspector (CLI smoke check):**
 
 ```bash
 npx @modelcontextprotocol/inspector --cli \
-  --transport http --server-url "http://127.0.0.1:8000/${MCP_SECRET}/mcp" \
+  --transport http --server-url "http://127.0.0.1:8010/${MCP_SECRET}/mcp" \
   --method tools/list
 ```
 
@@ -116,7 +116,7 @@ npx @modelcontextprotocol/inspector --cli \
   "mcpServers": {
     "delegate": {
       "type": "http",
-      "url": "http://127.0.0.1:8000/<MCP_SECRET>/mcp"
+      "url": "http://127.0.0.1:8010/<MCP_SECRET>/mcp"
     }
   }
 }

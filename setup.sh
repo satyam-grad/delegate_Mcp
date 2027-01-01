@@ -77,6 +77,8 @@ else
 fi
 chown root:root "$SECRET_FILE"
 chmod 600 "$SECRET_FILE"
+# xtrace guard: off (bash -x must never echo the secret value)
+case "$-" in *x*) _xtrace_was_on=1; set +x ;; *) _xtrace_was_on=0 ;; esac
 SECRET="$(tr -d '\n' < "$SECRET_FILE")"
 if ! printf '%s' "$SECRET" | grep -Eq '^[0-9a-f]{32}$'; then
   echo "error: $SECRET_FILE does not contain a 32-hex-char secret" >&2
@@ -92,6 +94,8 @@ install -m 600 /dev/null "$ENV_FILE"
 printf 'export MCP_SECRET=%q\n' "$SECRET" > "$ENV_FILE"
 chown root:root "$ENV_FILE"
 chmod 600 "$ENV_FILE"
+# xtrace guard: on
+if [ "$_xtrace_was_on" = 1 ]; then set -x; fi
 
 echo "==> installing app to $APP (root:delegate, read-only for the worker)"
 install -d -o root -g delegate -m 755 "$APP"
@@ -203,10 +207,14 @@ sleep 1
 echo "==> starting server as user 'delegate' (secret via $ENV_FILE, not argv)"
 # Root sources the root-only env file; `su` passes the environment through to
 # the delegate shell, which never sees the file itself.
+# xtrace guard: off (sourcing would trace `export MCP_SECRET=...`)
+case "$-" in *x*) _xtrace_was_on=1; set +x ;; *) _xtrace_was_on=0 ;; esac
 set -a
 # shellcheck source=/dev/null
 . "$ENV_FILE"
 set +a
+# xtrace guard: on
+if [ "$_xtrace_was_on" = 1 ]; then set -x; fi
 su -s /bin/bash delegate -c "
   HOME=/home/delegate;
   cd '$APP';
@@ -232,15 +240,20 @@ PID="$(cat "$RUNDIR/server.pid" 2>/dev/null || true)"
 SRV_USER="$(ps -o user= -p "$PID" 2>/dev/null | tr -d ' ' || true)"
 [ -n "$SRV_USER" ] || fail "server process $PID is not running"
 [ "$SRV_USER" = "delegate" ] || fail "server runs as '$SRV_USER', not 'delegate'"
+# xtrace guard: off (the grep pattern contains the secret)
+case "$-" in *x*) _xtrace_was_on=1; set +x ;; *) _xtrace_was_on=0 ;; esac
 if ! grep -qzxF "MCP_SECRET=$SECRET" "/proc/$PID/environ" 2>/dev/null; then
   fail "server process did not receive MCP_SECRET from $ENV_FILE"
 fi
+# xtrace guard: on
+if [ "$_xtrace_was_on" = 1 ]; then set -x; fi
 SRV_CMD="$(ps -o cmd= -p "$PID" 2>/dev/null || true)"
 
+# --- begin banner (never prints the secret; extracted by tests) ---
 echo
 echo "=== ready ==="
-echo "url:       http://127.0.0.1:$PORT/$SECRET/mcp"
-echo "secret:    $SECRET   (stored in $SECRET_FILE; rotate: sudo bash setup.sh --rotate)"
+echo "url:       http://127.0.0.1:$PORT/<secret>/mcp"
+echo "retrieve it with: sudo cat /etc/delegate-mcp/secret"
 echo "server:    user=$SRV_USER pid=$PID cmd=$SRV_CMD"
 echo "log:       $LOGDIR/server.log"
 echo "pid file:  $RUNDIR/server.pid"
@@ -251,3 +264,4 @@ echo "  git clone /tmp/delegate-review.bundle /tmp/opencode/delegate-review"
 echo "  git -C /tmp/opencode/delegate-review log --oneline   # review, then merge"
 echo
 echo "server runs as '$SRV_USER' - worker/acceptance inherit that UID, not $INVOKER's."
+# --- end banner ---

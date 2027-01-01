@@ -1,10 +1,12 @@
 """Static checks on setup.sh: secret file handling, source-dir ownership,
 invoker-relative paths, no secret on a command line, banner printed only
 after the delegate-user check. The script needs root to actually run, so
-these assertions are on its text (plus a `bash -n` syntax check)."""
+these assertions are on its text (plus a `bash -n` syntax check), except the
+banner and fail() blocks, which are executed directly with a fake secret."""
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -116,6 +118,105 @@ def test_setup_sh_never_prints_secret_on_failure():
     assert "$SECRET" not in fail_body, "the error reporter must not echo the secret"
     # every error path exits through fail() or an explicit >&2 message
     assert "exit 1" in text
+
+
+# ------------------------------------------- banner / error output, run live
+# The banner code is executed below with a KNOWN fake secret in the
+# environment: if any line (or `set -x` tracing it) echoed the value, the
+# assertion would see it in stdout/stderr.
+
+FAKE_SECRET = "0123456789abcdef0123456789abcdef"
+
+BANNER_MARKERS = ("# --- begin banner", "# --- end banner ---")
+
+
+def banner_block() -> str:
+    text = script()
+    start = text.index(BANNER_MARKERS[0])
+    end = text.index(BANNER_MARKERS[1])
+    return text[start:end]
+
+
+def run_bash(code: str, extra_env: dict[str, str], *, xtrace: bool):
+    prefix = "set -x; " if xtrace else ""
+    env = {**os.environ, "SECRET": FAKE_SECRET, **extra_env}
+    return subprocess.run(
+        ["bash", "-c", prefix + "set -u; " + code],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+@pytest.mark.parametrize("xtrace", [False, True], ids=["plain", "set -x"])
+def test_banner_never_prints_the_secret(xtrace: bool):
+    res = run_bash(
+        banner_block(),
+        {
+            "PORT": "8011",
+            "SRV_USER": "delegate",
+            "PID": "4242",
+            "SRV_CMD": "python -m delegate_mcp.server",
+            "LOGDIR": "/var/log/delegate-mcp",
+            "RUNDIR": "/run/delegate-mcp",
+            "INVOKER": "tester",
+            "REPO": "/home/delegate/practice_repo",
+        },
+        xtrace=xtrace,
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert FAKE_SECRET not in out, "banner leaked the secret"
+    assert "http://127.0.0.1:8011/<secret>/mcp" in res.stdout
+    assert "retrieve it with: sudo cat /etc/delegate-mcp/secret" in res.stdout
+    assert "secret:" not in res.stdout, "the 'secret:' line must be gone"
+
+
+@pytest.mark.parametrize("xtrace", [False, True], ids=["plain", "set -x"])
+def test_fail_path_never_prints_the_secret(xtrace: bool):
+    text = script()
+    fail_src = text[text.index("fail() {") : text.index("\nPID=")]
+    res = run_bash(
+        fail_src + '\nfail "something broke"\n',
+        {"LOGDIR": "/var/log/delegate-mcp"},
+        xtrace=xtrace,
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 1, out
+    assert FAKE_SECRET not in out, "fail() leaked the secret"
+    assert "error: something broke" in res.stderr
+
+
+# ------------------------------------------------------- xtrace-safe secret
+
+# A line that would put the secret VALUE into a traced/printed command:
+# assigning it, expanding it, or sourcing the env file that exports it.
+RISKY_SECRET_LINE = re.compile(
+    r"(^SECRET=|(?<![A-Za-z0-9_])\$SECRET(?![_A-Za-z0-9])|\. \"\$ENV_FILE\")"
+)
+
+
+def test_secret_value_lines_are_xtrace_guarded():
+    """Under `set -x` bash prints expanded commands, so every line that
+    touches the secret value must sit inside a `set +x` guard."""
+    text = script()
+    offs = text.count("# xtrace guard: off")
+    ons = text.count("# xtrace guard: on")
+    assert offs == ons and offs >= 2, "unbalanced xtrace guards"
+
+    guarded, offending = False, []
+    for no, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("# xtrace guard: off"):
+            guarded = True
+            continue
+        if stripped.startswith("# xtrace guard: on"):
+            guarded = False
+            continue
+        if RISKY_SECRET_LINE.search(line) and not guarded:
+            offending.append((no, stripped))
+    assert not offending, f"unguarded secret handling: {offending}"
+    assert not guarded, "a guard was left open at end of file"
 
 
 def test_setup_sh_uses_invoker_home_not_hardcoded_account():
