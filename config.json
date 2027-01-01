@@ -3,5 +3,5 @@
   "worker_model": "opencode/deepseek-v4.1-flash-free",
   "task_timeout_s": 900,
   "port": 8010,
-  "allowed_acceptance_prefixes": ["pytest", "npm test", "python -m pytest"]
+  "allowed_acceptance_prefixes": ["pytest", "python -m pytest"]
 }

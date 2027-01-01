@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import state
+from .security import PathSecurityError, resolve_safe_path
 
 QUEUED = "queued"
 RUNNING = "running"
@@ -35,6 +36,10 @@ TIMEOUT = "timeout"
 TERMINAL_STATES = frozenset({PASSED, FAILED, CANCELLED, TIMEOUT})
 
 STATUS_LOG_TAIL = 40
+
+# task_diff returns at most this many chars of diff; larger diffs are replaced
+# by `git diff --stat` plus the first DIFF_MAX_CHARS chars and a note.
+DIFF_MAX_CHARS = 20000
 
 # Permission rules written into every worktree before opencode starts.
 # --auto approves anything not explicitly denied, so we need explicit denies
@@ -108,6 +113,10 @@ class Job:
     started_at: float | None = None
     finished_at: float | None = None
     base_sha: str = ""
+    # Tip of the job branch when the job became PASSED. merge_task refuses to
+    # merge unless the branch still points at exactly this commit, and merges
+    # this sha rather than the (mutable) branch name.
+    head_sha: str = ""
     branch: str = ""
     worktree: str = ""  # relative to project root
     log_file: str = ""  # relative to project root
@@ -367,18 +376,49 @@ class JobManager:
             "goal": goal,
         }
 
-    def task_diff(self, job_id: str) -> str:
-        """Git diff of the job branch vs its base commit (see task_diff tool)."""
+    def task_diff(self, job_id: str, path: str | None = None) -> str:
+        """Git diff of the job branch vs its base commit (see task_diff tool).
+
+        First line is always "head: <sha>" (the commit that passed, empty
+        until the job passes). ``path`` narrows the diff to one project path
+        and is validated like every other tool path. Diffs longer than
+        DIFF_MAX_CHARS are replaced by `git diff --stat` + the first
+        DIFF_MAX_CHARS chars + a truncation note.
+        """
         job = self._get(job_id)
         if job.discarded:
             raise JobError(f"job {job_id} was discarded; its worktree is gone")
         worktree = self.root / job.worktree
         if not worktree.is_dir():
             raise JobError(f"worktree for job {job_id} is missing")
-        res = self._git("diff", job.base_sha, cwd=worktree)
+
+        rel: str | None = None
+        if path is not None:
+            wt = worktree.resolve()
+            try:
+                rel = str(resolve_safe_path(wt, path).relative_to(wt))
+            except PathSecurityError as exc:
+                raise JobError(f"invalid path: {exc}") from None
+
+        scope = ["--", rel] if rel is not None else []
+        res = self._git("diff", job.base_sha, *scope, cwd=worktree)
         if res.returncode != 0:
             raise JobError(f"git diff failed: {res.stderr.strip()}")
-        return res.stdout or "(no changes)"
+
+        head_line = f"head: {job.head_sha}" if job.head_sha else "head: (not set)"
+        diff = res.stdout or "(no changes)"
+        if len(diff) <= DIFF_MAX_CHARS:
+            return f"{head_line}\n{diff}"
+
+        stat = self._git("diff", "--stat", job.base_sha, *scope, cwd=worktree)
+        stat_text = stat.stdout.strip() if stat.returncode == 0 else "(stat unavailable)"
+        if not stat_text:
+            stat_text = "(stat unavailable)"
+        return (
+            f"{head_line}\n{stat_text}\n{diff[:DIFF_MAX_CHARS]}\n"
+            f"... [truncated: diff is {len(diff)} chars, showing the first "
+            f"{DIFF_MAX_CHARS}. Pass path= to narrow the diff.]"
+        )
 
     def merge_task(self, job_id: str) -> str:
         """Merge a passed job's branch into the main project (see tool doc)."""
@@ -387,6 +427,25 @@ class JobManager:
             raise JobError(f"job {job_id} was discarded; its branch is gone")
         if job.state != PASSED:
             raise JobError(f"job must be passed before merge (currently {job.state})")
+
+        if not job.head_sha:
+            raise JobError(
+                f"job {job_id} has no recorded head_sha (the branch head could "
+                "not be resolved when it passed); refusing to merge"
+            )
+        tip = self._git("rev-parse", "--verify", f"refs/heads/{job.branch}")
+        if tip.returncode != 0:
+            raise JobError(
+                f"could not resolve branch {job.branch}: "
+                + (tip.stderr.strip() or "git rev-parse failed")
+            )
+        tip_sha = tip.stdout.strip()
+        if tip_sha != job.head_sha:
+            raise JobError(
+                f"branch tip {tip_sha[:12]} does not match recorded head "
+                f"{job.head_sha[:12]} (branch {job.branch} changed after the job "
+                "passed); refusing to merge"
+            )
 
         status = self._git("status", "--porcelain")
         if status.returncode != 0:
@@ -397,7 +456,8 @@ class JobManager:
             )
 
         message = f"Merge {job.branch}: {job.goal[:60]}"
-        res = self._git("merge", "--no-ff", job.branch, "-m", message)
+        # Merge the exact commit that passed, not the (mutable) branch name.
+        res = self._git("merge", "--no-ff", job.head_sha, "-m", message)
         if res.returncode != 0:
             detail = (res.stderr or res.stdout).strip()
             self._git("merge", "--abort")  # best effort: never leave a half-merged tree
@@ -461,7 +521,10 @@ class JobManager:
     def _git(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
         try:
             return subprocess.run(
-                ["git", *args],
+                # Never run repository hooks: the project's .git/hooks could
+                # contain arbitrary code written by an earlier worker/job, and
+                # a hook failure would also block committing a passing job.
+                ["git", "-c", "core.hooksPath=/dev/null", *args],
                 cwd=str(cwd or self.root),
                 capture_output=True,
                 text=True,
@@ -566,6 +629,21 @@ class JobManager:
                     break
         return out
 
+    def _acceptance_allowed(self, argv: list[str]) -> bool:
+        """True if argv starts with one of the configured prefixes, compared
+        token by token (shlex), so "pytest" matches `pytest -q` but not
+        `pytest-evil` and not `python3 -cfoo` for prefix "python3 -c"."""
+        for prefix in self.allowed_acceptance_prefixes:
+            try:
+                tokens = shlex.split(prefix)
+            except ValueError:
+                continue  # unusable prefix: never matches
+            if not tokens:
+                continue  # empty prefix would match everything
+            if argv[: len(tokens)] == tokens:
+                return True
+        return False
+
     def _run_acceptance(self, job: Job, worktree: Path) -> tuple[str, str, str]:
         """Run the acceptance command in the worktree.
 
@@ -580,24 +658,27 @@ class JobManager:
         production, run the MCP server as a dedicated unprivileged user and/or
         inside a container so a malicious worker cannot read ~/.ssh, etc.
 
+        The prefix gate compares shlex tokens: the configured prefix "pytest"
+        matches `pytest -q` but NOT `pytest-evil` (a plain startswith check
+        would accept the latter).
+
         Returns (status, summary, error). status is one of
         passed | failed | not-allowed | timeout | error.
         """
         cmd = job.acceptance.strip()
-        allowed = any(cmd.startswith(p) for p in self.allowed_acceptance_prefixes)
-        if not allowed:
-            prefixes = ", ".join(self.allowed_acceptance_prefixes) or "(none configured)"
-            return (
-                "not-allowed",
-                f"not allowed: {cmd}",
-                f"acceptance command not allowed (must start with one of: {prefixes}): {cmd}",
-            )
         try:
             argv = shlex.split(cmd)
         except ValueError as exc:
             return "error", f"invalid: {cmd}", f"acceptance command could not be parsed: {exc}"
         if not argv:
             return "error", "invalid: (empty)", "acceptance command is empty"
+        if not self._acceptance_allowed(argv):
+            prefixes = ", ".join(self.allowed_acceptance_prefixes) or "(none configured)"
+            return (
+                "not-allowed",
+                f"not allowed: {cmd}",
+                f"acceptance command not allowed (must start with one of: {prefixes}): {cmd}",
+            )
         try:
             result = subprocess.run(
                 argv,
@@ -826,8 +907,29 @@ class JobManager:
                 job.exit_code = exit_code
             if acceptance_result is not None:
                 job.acceptance_result = acceptance_result
+            if state == PASSED:
+                # Pin the exact commit that passed: merge_task merges this sha
+                # and refuses if the branch tip no longer matches.
+                try:
+                    job.head_sha = self._branch_head(job)
+                except Exception:
+                    job.head_sha = ""
+                if not job.head_sha:
+                    self._log(
+                        job,
+                        "warning: could not resolve branch head; merge_task will refuse",
+                    )
             self._save()
             self._log(job, f"state -> {state}" + (f" ({error})" if error else ""))
+
+    def _branch_head(self, job: Job) -> str:
+        """Tip commit of the job's branch, or "" if it cannot be resolved."""
+        if not job.branch:
+            return ""
+        res = self._git("rev-parse", "--verify", f"refs/heads/{job.branch}")
+        if res.returncode != 0:
+            return ""
+        return res.stdout.strip()
 
     def wait_for_terminal(self, job_id: str, timeout: float = 30.0) -> str:
         """Test/helper: block until the job leaves queued/running."""
@@ -858,7 +960,8 @@ def start_task(
     `do_not_touch`: project-relative paths the worker must never modify
     (doing so fails the job).
     `acceptance`: command that must pass inside the worktree (e.g. "pytest");
-    it must start with an allowed prefix, otherwise the job fails.
+    it must match an allowed prefix token-by-token (so "pytest" allows
+    "pytest -q" but not "pytest-evil"), otherwise the job fails.
     `model`: optional opencode "provider/model" override of the configured
     worker_model. Returns a job_id; only ONE job runs at a time, others are
     queued. Poll task_status(job_id) to follow progress - do not start a
@@ -879,24 +982,32 @@ def task_status(job_id: str) -> dict:
     return state.get_manager().task_status(job_id)
 
 
-def task_diff(job_id: str) -> str:
+def task_diff(job_id: str, path: str | None = None) -> str:
     """Show the git diff of a task's branch vs the commit it started from.
 
-    Use after task_status shows "running" or "passed" to review exactly what
-    the worker changed, BEFORE calling merge_task. Returns "(no changes)" if
-    the worker has not changed anything yet.
+    The first line is always `head: <sha>`: the exact commit that passed,
+    which is what merge_task will merge. Use after task_status shows
+    "running" or "passed" to review exactly what the worker changed, BEFORE
+    calling merge_task. Returns "(no changes)" if the worker has not changed
+    anything yet.
+    `path`: optional project-relative path (e.g. "src/app.py") to show only
+    that file's diff; "..", absolute paths, .git/, .delegate/ and .env* are
+    rejected. Very large diffs are shortened to `git diff --stat` plus the
+    first 20000 characters with a note, so re-run with path= to see more.
     """
-    return state.get_manager().task_diff(job_id)
+    return state.get_manager().task_diff(job_id, path)
 
 
 def merge_task(job_id: str) -> str:
     """Merge a finished task's branch into the main project (git merge --no-ff).
 
-    Preconditions (both enforced, raises otherwise): task_status(job_id) ==
-    "passed" AND the main working tree is clean (verify with git_status first;
-    commit or stash anything local). Always review task_diff(job_id) BEFORE
-    merging. On merge conflicts the merge is aborted and the tree is left
-    untouched, with the git error in the message. After a successful merge use
+    Preconditions (all enforced, raises otherwise): task_status(job_id) ==
+    "passed", the branch tip still equals the `head: <sha>` recorded when it
+    passed (if the branch was modified afterwards the merge is refused), AND
+    the main working tree is clean (verify with git_status first; commit or
+    stash anything local). Always review task_diff(job_id) BEFORE merging.
+    On merge conflicts the merge is aborted and the tree is left untouched,
+    with the git error in the message. After a successful merge use
     discard_task(job_id) to clean up the worktree and branch.
     """
     return state.get_manager().merge_task(job_id)

@@ -20,13 +20,14 @@ calls the tools below.
 | `git_status()` | Current branch + changed files of the main tree. Call before proposing work and **before `merge_task`** (it requires a clean tree). |
 | `start_task(goal, files, do_not_touch, acceptance, model=None)` | Delegate work once you can write a precise `goal`. Returns a `job_id`. Only ONE job runs at a time; others queue. |
 | `task_status(job_id)` | Poll every 30–60 s: `state` (`queued/running/passed/failed/cancelled/timeout`), `elapsed_s`, last 40 log lines, `acceptance_result`, `error`. |
-| `task_diff(job_id)` | Review exactly what the worker changed (branch vs base) — **before merging**. |
-| `merge_task(job_id)` | Merge a **`passed`** job into the main tree (`git merge --no-ff`). Requires a clean main tree; on conflict the merge is aborted. |
+| `task_diff(job_id, path=None)` | Review exactly what the worker changed (branch vs base) — **before merging**. First line is `head: <sha>`, the exact commit that will be merged; `path` narrows to one file, and very large diffs are truncated to `--stat` + the first 20 000 chars. |
+| `merge_task(job_id)` | Merge a **`passed`** job into the main tree (`git merge --no-ff`, merging the recorded `head: <sha>` — refused if the branch tip moved after passing). Requires a clean main tree; on conflict the merge is aborted. |
 | `discard_task(job_id)` | Throw away a finished job (removes its worktree and branch). |
 | `cancel_task(job_id)` | Stop a queued/running job (e.g. wrong goal, stuck worker). |
 
 No tool can run arbitrary shell commands. The only command ever executed from
-`acceptance` must start with one of `allowed_acceptance_prefixes`, and it runs
+`acceptance` must start with one of `allowed_acceptance_prefixes` (compared
+token-by-token: `pytest` allows `pytest -q` but not `pytest-evil`), and it runs
 argv-only (no shell), inside the job's worktree, with the task timeout.
 
 ## Job model
@@ -70,7 +71,7 @@ FastMCP API — `mcp` 2.x renamed it to `MCPServer`.)
 | `worker_model` | Default opencode model, `provider/model` (e.g. `ollama/qwen2.5:7b-instruct-q4_K_M`). Overridable per job via `model=`. |
 | `task_timeout_s` | Worker **and** acceptance timeout (default 900). |
 | `port` | Listen port on 127.0.0.1 (default 8000). |
-| `allowed_acceptance_prefixes` | e.g. `["pytest", "npm test", "python -m pytest"]`. An acceptance command not starting with one of these fails the job without being executed. |
+| `allowed_acceptance_prefixes` | e.g. `["pytest", "python -m pytest"]`. An acceptance command whose argv doesn't start with one of these fails the job without being executed. |
 
 ### 3. Set the secret and start
 

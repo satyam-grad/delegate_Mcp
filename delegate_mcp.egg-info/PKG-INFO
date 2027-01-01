@@ -1,8 +1,0 @@
-Metadata-Version: 2.4
-Name: delegate-mcp
-Version: 0.1.0
-Summary: MCP server: a leader model reads a project and delegates coding tasks to opencode workers running in isolated git worktrees
-Requires-Python: >=3.10
-Requires-Dist: mcp<2,>=1.9
-Provides-Extra: dev
-Requires-Dist: pytest>=8; extra == "dev"
