@@ -113,9 +113,10 @@ class Job:
     started_at: float | None = None
     finished_at: float | None = None
     base_sha: str = ""
-    # Tip of the job branch when the job became PASSED. merge_task refuses to
-    # merge unless the branch still points at exactly this commit, and merges
-    # this sha rather than the (mutable) branch name.
+    # Tip of the job branch, read immediately after the passing commit in
+    # _commit_changes (never re-resolved later). merge_task refuses to merge
+    # unless the branch still points at exactly this commit, and merges this
+    # sha rather than the (mutable) branch name; task_diff diffs base..head.
     head_sha: str = ""
     branch: str = ""
     worktree: str = ""  # relative to project root
@@ -380,10 +381,15 @@ class JobManager:
         """Git diff of the job branch vs its base commit (see task_diff tool).
 
         First line is always "head: <sha>" (the commit that passed, empty
-        until the job passes). ``path`` narrows the diff to one project path
-        and is validated like every other tool path. Diffs longer than
-        DIFF_MAX_CHARS are replaced by `git diff --stat` + the first
-        DIFF_MAX_CHARS chars + a truncation note.
+        until the job passes). Once head_sha is set the diff is
+        ``base_sha..head_sha`` -- the exact commit that will be merged -- so
+        later edits in the worktree cannot change what the reviewer sees.
+        Before that (queued/running) the live working tree is shown.
+
+        ``path`` narrows the diff to one project path and is validated like
+        every other tool path. Diffs longer than DIFF_MAX_CHARS are replaced
+        by `git diff --stat` + the first DIFF_MAX_CHARS chars + a truncation
+        note.
         """
         job = self._get(job_id)
         if job.discarded:
@@ -401,7 +407,10 @@ class JobManager:
                 raise JobError(f"invalid path: {exc}") from None
 
         scope = ["--", rel] if rel is not None else []
-        res = self._git("diff", job.base_sha, *scope, cwd=worktree)
+        # head_sha set -> diff the recorded commit pair (stable review);
+        # otherwise -> diff base against the live working tree (progress).
+        right = [job.head_sha] if job.head_sha else []
+        res = self._git("diff", job.base_sha, *right, *scope, cwd=worktree)
         if res.returncode != 0:
             raise JobError(f"git diff failed: {res.stderr.strip()}")
 
@@ -410,7 +419,9 @@ class JobManager:
         if len(diff) <= DIFF_MAX_CHARS:
             return f"{head_line}\n{diff}"
 
-        stat = self._git("diff", "--stat", job.base_sha, *scope, cwd=worktree)
+        stat = self._git(
+            "diff", "--stat", job.base_sha, *right, *scope, cwd=worktree
+        )
         stat_text = stat.stdout.strip() if stat.returncode == 0 else "(stat unavailable)"
         if not stat_text:
             stat_text = "(stat unavailable)"
@@ -710,8 +721,21 @@ class JobManager:
 
     def _commit_changes(self, job: Job, worktree: Path, changed: set[str]) -> str | None:
         """Commit the worker's changes on the job branch so merge/task_diff
-        see them. Returns an error message, or None on success/nothing to do."""
+        see them, and pin job.head_sha to the resulting commit.
+
+        The sha is read immediately after `git commit` (or, when there is
+        nothing to commit, from the untouched HEAD) so `_finalize` never has
+        to re-resolve the branch -- what merge_task later compares against is
+        decided here, at commit time.
+
+        Returns an error message, or None on success/nothing to do."""
         if not changed:
+            # Nothing to commit: the branch head is still base_sha. Record it
+            # anyway so merge_task can run its clean-tree check (and merging a
+            # no-op job is a no-op merge).
+            job.head_sha = self._rev(worktree, "HEAD")
+            if not job.head_sha:
+                return "could not resolve HEAD in the job worktree"
             return None
         # Only stage the worker's actual changes, never delegate-mcp
         # infrastructure (opencode.json, __pycache__, etc.).
@@ -723,7 +747,18 @@ class JobManager:
         )
         if commit.returncode != 0:
             return f"git commit failed: {(commit.stderr or commit.stdout).strip()}"
+        # Read the new HEAD straight away: this is the commit merge_task
+        # will merge and task_diff will show.
+        head = self._rev(worktree, "HEAD")
+        if not head:
+            return "git commit succeeded but the new HEAD could not be resolved"
+        job.head_sha = head
         return None
+
+    def _rev(self, cwd: Path, rev: str = "HEAD") -> str:
+        """`git rev-parse --verify <rev>` in cwd, or "" if it cannot be resolved."""
+        res = self._git("rev-parse", "--verify", rev, cwd=cwd)
+        return res.stdout.strip() if res.returncode == 0 else ""
 
     def _post_worker(self, job: Job, *, exit_code: int) -> None:
         """After a successful worker run: enforce do_not_touch, run the
@@ -907,18 +942,9 @@ class JobManager:
                 job.exit_code = exit_code
             if acceptance_result is not None:
                 job.acceptance_result = acceptance_result
-            if state == PASSED:
-                # Pin the exact commit that passed: merge_task merges this sha
-                # and refuses if the branch tip no longer matches.
-                try:
-                    job.head_sha = self._branch_head(job)
-                except Exception:
-                    job.head_sha = ""
-                if not job.head_sha:
-                    self._log(
-                        job,
-                        "warning: could not resolve branch head; merge_task will refuse",
-                    )
+            # NOTE: head_sha is NOT resolved here. It is set by _commit_changes
+            # at commit time; re-resolving the branch in _finalize would let a
+            # tip moved in between be recorded as "the commit that passed".
             self._save()
             self._log(job, f"state -> {state}" + (f" ({error})" if error else ""))
 

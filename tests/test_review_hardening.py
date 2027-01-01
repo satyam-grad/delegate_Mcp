@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -122,6 +123,50 @@ def test_merge_merges_the_recorded_head_sha(project: Path):
     assert git(project, "status", "--porcelain") == ""
 
 
+def test_head_sha_read_at_commit_not_re_resolved(project: Path, monkeypatch):
+    """_commit_changes reads HEAD right after `git commit`; _finalize must
+    never re-resolve the branch (a tip moved in between would otherwise be
+    recorded as 'the commit that passed')."""
+    mgr = make_manager(project)
+    resolved: list[str] = []
+    monkeypatch.setattr(
+        mgr, "_branch_head", lambda job: resolved.append(job.id) or "0" * 40
+    )
+
+    jid = run_job(mgr)
+    assert mgr.task_status(jid)["state"] == PASSED
+
+    assert resolved == [], "_finalize re-resolved the branch head"
+    job = mgr._get(jid)
+    assert job.head_sha == git(project, "rev-parse", f"delegate/{jid}").strip()
+    assert job.head_sha != "0" * 40
+    # persisted with the job, so a restart keeps the same pinned commit
+    persisted = json.loads((project / ".delegate" / "jobs.json").read_text())["jobs"]
+    assert persisted[jid]["head_sha"] == job.head_sha
+
+
+def test_no_change_job_still_records_head(project: Path):
+    """A job that passes with nothing to commit records the untouched HEAD,
+    so merge_task still reaches its clean-tree check instead of refusing
+    with 'no recorded head_sha'."""
+    mgr = make_manager(project, worker_cmd=lambda job: [sys.executable, "-c", "pass"])
+    jid = mgr.start_task("nothing to do", [], [], 'python3 -c "print(1)"')
+    assert mgr.wait_for_terminal(jid) == PASSED
+
+    job = mgr._get(jid)
+    assert job.head_sha == job.base_sha
+    assert mgr.task_diff(jid) == f"head: {job.base_sha}\n(no changes)"
+
+    readme = project / "README.md"
+    readme.write_text("local uncommitted work\n")
+    try:
+        with pytest.raises(JobError, match="not clean"):
+            mgr.merge_task(jid)
+    finally:
+        readme.write_text("# demo\n")
+    assert "merged" in mgr.merge_task(jid)  # clean tree: no-op merge is fine
+
+
 # ----------------------------------------------------------------- git hooks
 
 def test_git_commands_never_run_repo_hooks(project: Path):
@@ -192,6 +237,62 @@ def test_acceptance_prefix_is_token_based(project: Path, tmp_path: Path, monkeyp
 
 
 # ---------------------------------------------------------------- task_diff
+
+def test_task_diff_ignores_worktree_edits_after_pass(project: Path):
+    """Once PASSED, task_diff diffs base..head_sha: editing the worktree
+    (tracked, untracked or the committed file itself) must not change a
+    single character of the review output, and the merge must still bring in
+    the committed content, not the tampered one."""
+    mgr = make_manager(project)
+    jid = run_job(mgr)
+    assert mgr.task_status(jid)["state"] == PASSED
+    before = mgr.task_diff(jid)
+    assert "feature.txt" in before
+
+    wt = project / ".delegate" / "jobs" / jid
+    (wt / "feature.txt").write_text("tampered after the job passed\n")
+    (wt / "README.md").write_text("tracked file tampered\n")
+    (wt / "junk.txt").write_text("untracked junk\n")
+
+    after = mgr.task_diff(jid)
+    assert after == before
+    assert "tampered" not in after
+    assert "junk" not in after
+
+    mgr.merge_task(jid)
+    assert (project / "feature.txt").read_text() == "ok"  # committed content wins
+
+
+def test_task_diff_shows_live_worktree_before_pass(project: Path):
+    """head_sha is not set while the job runs, so task_diff still shows the
+    live working tree (that is how the leader watches progress)."""
+    marker = "live edit during the run\n"
+
+    def worker(job):
+        return [
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; Path('README.md').write_text({marker!r});"
+            " import time; time.sleep(5)",
+        ]
+
+    mgr = make_manager(project, worker_cmd=worker)
+    jid = mgr.start_task("slow edit", ["README.md"], [], 'python3 -c "print(1)"')
+
+    wt = project / ".delegate" / "jobs" / jid
+    deadline = time.time() + 20
+    while time.time() < deadline and marker not in (wt / "README.md").read_text():
+        time.sleep(0.2)
+    if marker not in (wt / "README.md").read_text():
+        pytest.fail("worker never made its edit")
+
+    diff = mgr.task_diff(jid)
+    assert "head: (not set)" in diff
+    assert "+live edit during the run" in diff
+
+    assert mgr.wait_for_terminal(jid, timeout=30) == PASSED
+    assert mgr._get(jid).head_sha  # pinned now that it passed
+
 
 def test_task_diff_truncates_large_diffs(project: Path):
     big = "x" * (DIFF_MAX_CHARS + 5000)

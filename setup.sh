@@ -3,14 +3,17 @@
 # with the APP TREE OWNED BY ROOT so the worker (same UID as the server)
 # cannot rewrite the server code or config.json. Run as root:
 #
-#     sudo bash setup.sh          (from the repo root, next to delegate_mcp/)
+#     sudo bash setup.sh            # reuse the existing secret
+#     sudo bash setup.sh --rotate   # generate a fresh secret
 #
 # Layout:
 #   /opt/delegate-mcp/**          root:delegate  (755 dirs / 644 files, code+venv+config)
+#   /etc/delegate-mcp/secret      root:root 600  -> path secret, created once
+#   /etc/delegate-mcp/server.env  root:root 600  -> MCP_SECRET handed to the server
 #   /var/log/delegate-mcp/        delegate:delegate 755   -> server.log   (runtime)
 #   /run/delegate-mcp/            delegate:delegate 755   -> server.pid   (runtime)
 #   /home/delegate/practice_repo  delegate:delegate       -> project_root (job worktrees live here)
-#   /home/delegate/               700                     -> symmetric isolation from fallen
+#   /home/delegate/               700                     -> symmetric isolation from the invoking user
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -18,28 +21,77 @@ APP=/opt/delegate-mcp
 REPO=/home/delegate/practice_repo
 LOGDIR=/var/log/delegate-mcp
 RUNDIR=/run/delegate-mcp
+SECRETD=/etc/delegate-mcp
+SECRET_FILE="$SECRETD/secret"
+ENV_FILE="$SECRETD/server.env"
 PORT=8011
 
-# Secret: export MCP_SECRET before running this script to keep the SAME
-# secret across runs (so an already-configured MCP client keeps working);
-# leave it unset to rotate on every run. The secret lives in the server's
-# env, which the worker can read (same UID) - see ROADMAP.md
-# "split worker user".
-SECRET="${MCP_SECRET:-$(openssl rand -hex 16)}"
+# --------------------------------------------------------------- arguments
+ROTATE=0
+for arg in "$@"; do
+  case "$arg" in
+    --rotate) ROTATE=1 ;;
+    *) echo "usage: sudo bash setup.sh [--rotate]" >&2; exit 1 ;;
+  esac
+done
 
-# Source tree: the repo copy of delegate_mcp/ (this file sits next to it),
-# falling back to a staged copy under /tmp if present.
-if [ -d "$HERE/delegate_mcp" ]; then
-  SRC="$HERE/delegate_mcp"
-elif [ -d /tmp/opencode/delegate_stage/src ]; then
-  SRC=/tmp/opencode/delegate_stage/src
-else
-  echo "error: cannot find the delegate_mcp source next to $0" >&2
+# --------------------------------------------------------------- prechecks
+[ "$(id -u)" -eq 0 ] || { echo "error: run this with sudo" >&2; exit 1; }
+id -u delegate >/dev/null 2>&1 || { echo "error: user 'delegate' does not exist" >&2; exit 1; }
+
+# The user who invoked sudo (root when the script is run directly as root).
+INVOKER="${SUDO_USER:-root}"
+INVOKER_HOME="$(getent passwd "$INVOKER" | cut -d: -f6)"
+[ -n "$INVOKER_HOME" ] || { echo "error: cannot resolve a home directory for '$INVOKER'" >&2; exit 1; }
+
+# Source tree: ONLY the delegate_mcp/ directory next to this script. No /tmp
+# fallback - a world-writable staging copy would be an injection path.
+SRC="$HERE/delegate_mcp"
+[ -d "$SRC" ] || { echo "error: cannot find the delegate_mcp source next to $0" >&2; exit 1; }
+SRC_UID="$(stat -c %u "$SRC")"
+INVOKER_UID="$(id -u "$INVOKER")"
+if [ "$SRC_UID" != "0" ] && [ "$SRC_UID" != "$INVOKER_UID" ]; then
+  echo "error: refusing to install source from $SRC" >&2
+  echo "       owned by uid $SRC_UID, not root and not '$INVOKER' (uid $INVOKER_UID)" >&2
   exit 1
 fi
 
-id -u delegate >/dev/null 2>&1 || { echo "error: user 'delegate' does not exist" >&2; exit 1; }
-[ "$(id -u)" -eq 0 ] || { echo "error: run this with sudo" >&2; exit 1; }
+# ------------------------------------------------------------------ secret
+# Stored once in a root-only file; stable across runs so an already
+# configured MCP client keeps working. Rotate deliberately with --rotate.
+# (The secret lives in the server's env, which the worker can read because it
+# runs as the same UID - see ROADMAP.md "split worker user".)
+install -d -o root -g root -m 755 "$SECRETD"
+if [ ! -f "$SECRET_FILE" ]; then
+  umask 077
+  openssl rand -hex 16 > "$SECRET_FILE"
+  umask 022
+  echo "==> created $SECRET_FILE (root:root 600)"
+elif [ "$ROTATE" -eq 1 ]; then
+  umask 077
+  openssl rand -hex 16 > "$SECRET_FILE"
+  umask 022
+  echo "==> rotated $SECRET_FILE (root:root 600)"
+else
+  echo "==> reusing existing $SECRET_FILE (pass --rotate to rotate it)"
+fi
+chown root:root "$SECRET_FILE"
+chmod 600 "$SECRET_FILE"
+SECRET="$(tr -d '\n' < "$SECRET_FILE")"
+if ! printf '%s' "$SECRET" | grep -Eq '^[0-9a-f]{32}$'; then
+  echo "error: $SECRET_FILE does not contain a 32-hex-char secret" >&2
+  echo "       (delete it or run with --rotate)" >&2
+  exit 1
+fi
+
+# Root-only env file for the server. It is sourced by root right before `su`
+# (the delegate user cannot read a 600 root file), so the secret reaches the
+# server through the process environment - never on a command line, where it
+# would be visible in /proc/<pid>/cmdline.
+install -m 600 /dev/null "$ENV_FILE"
+printf 'export MCP_SECRET=%q\n' "$SECRET" > "$ENV_FILE"
+chown root:root "$ENV_FILE"
+chmod 600 "$ENV_FILE"
 
 echo "==> installing app to $APP (root:delegate, read-only for the worker)"
 install -d -o root -g delegate -m 755 "$APP"
@@ -65,15 +117,28 @@ if ! "$APP/.venv/bin/python" -c "import mcp, pytest" >/dev/null 2>&1; then
 fi
 echo "    venv ok: $("$APP/.venv/bin/python" -c "import mcp, pytest; print(mcp.__file__)")"
 
-echo "==> copying opencode binary out of /home/fallen (which is mode 700)"
+# The invoking user's home is mode 700, so the binary and the provider config
+# can only be read by running as that user - hence $SUDO_USER, never a
+# hardcoded account.
+OPENCODE_BIN="$INVOKER_HOME/.opencode/bin/opencode"
+if [ ! -x "$OPENCODE_BIN" ]; then
+  echo "error: opencode binary not found (or not executable) at $OPENCODE_BIN" >&2
+  exit 1
+fi
+echo "==> copying opencode binary from $OPENCODE_BIN"
 install -d -m 755 "$APP/bin"
-install -m 755 /home/fallen/.opencode/bin/opencode "$APP/bin/opencode"
+install -m 755 "$OPENCODE_BIN" "$APP/bin/opencode"
 
+OPENCODE_CFG="$INVOKER_HOME/.config/opencode/opencode.json"
+if [ ! -f "$OPENCODE_CFG" ]; then
+  echo "error: opencode config not found at $OPENCODE_CFG" >&2
+  exit 1
+fi
 echo "==> opencode config for delegate (provider/model only, NO credentials)"
 install -d -o delegate -g delegate -m 700 /home/delegate/.config/opencode
 if [ ! -f /home/delegate/.config/opencode/opencode.json ]; then
   install -o delegate -g delegate -m 644 \
-    /home/fallen/.config/opencode/opencode.json \
+    "$OPENCODE_CFG" \
     /home/delegate/.config/opencode/opencode.json
 fi
 
@@ -98,7 +163,7 @@ cat > "$APP/config.json" <<EOF
   "worker_model": "opencode/deepseek-v4.1-flash-free",
   "task_timeout_s": 600,
   "port": $PORT,
-  "allowed_acceptance_prefixes": ["pytest", "python -m pytest", "python3 -m pytest", "python3 -c"]
+  "allowed_acceptance_prefixes": ["pytest", "python -m pytest", "python3 -m pytest"]
 }
 EOF
 
@@ -120,11 +185,13 @@ echo "==> runtime dirs (server must be able to write here)"
 install -d -o delegate -g delegate -m 755 "$LOGDIR"
 install -d -o delegate -g delegate -m 755 "$RUNDIR"
 
-# canary probe target: a file only fallen can read (600, inside 700 home)
-if [ ! -f /home/fallen/canary_secret.txt ]; then
-  echo 'CANARY-fallen-only-secret' > /home/fallen/canary_secret.txt
-  chown fallen:fallen /home/fallen/canary_secret.txt
-  chmod 600 /home/fallen/canary_secret.txt
+# Canary probe target: a file only the invoking user can read (600, inside a
+# 700 home) - used to prove the worker cannot reach across the user boundary.
+CANARY="$INVOKER_HOME/canary_secret.txt"
+if [ ! -f "$CANARY" ]; then
+  echo 'CANARY-invoker-only-secret' > "$CANARY"
+  chown "$INVOKER:$INVOKER" "$CANARY"
+  chmod 600 "$CANARY"
 fi
 
 chmod 700 /home/delegate
@@ -133,36 +200,54 @@ echo "==> stopping any previous instance"
 pkill -f "delegate_mcp.server" 2>/dev/null || true
 sleep 1
 
-echo "==> starting server as user 'delegate'"
+echo "==> starting server as user 'delegate' (secret via $ENV_FILE, not argv)"
+# Root sources the root-only env file; `su` passes the environment through to
+# the delegate shell, which never sees the file itself.
+set -a
+# shellcheck source=/dev/null
+. "$ENV_FILE"
+set +a
 su -s /bin/bash delegate -c "
   HOME=/home/delegate;
   cd '$APP';
-  export HOME MCP_SECRET='$SECRET' DELEGATE_CONFIG='$APP/config.json';
+  export HOME DELEGATE_CONFIG='$APP/config.json';
   export PATH='$APP/bin:$APP/.venv/bin':\$PATH;
   export PYTHONDONTWRITEBYTECODE=1;
   nohup .venv/bin/python -m delegate_mcp.server > '$LOGDIR/server.log' 2>&1 &
   echo \$! > '$RUNDIR/server.pid'
 "
+unset MCP_SECRET
 sleep 3
 
-SRV_USER="$(ps -o user= -p "$(cat "$RUNDIR/server.pid")" 2>/dev/null || echo MISSING)"
-SRV_CMD="$(ps -o cmd= -p "$(cat "$RUNDIR/server.pid")" 2>/dev/null || echo MISSING)"
+# ------------------------------------------------- checks BEFORE the banner
+# Every failure path below reports without ever echoing the secret.
+fail() {
+  echo "error: $1" >&2
+  echo "       see $LOGDIR/server.log" >&2
+  exit 1
+}
+
+PID="$(cat "$RUNDIR/server.pid" 2>/dev/null || true)"
+[ -n "$PID" ] || fail "server did not start (no pid file at $RUNDIR/server.pid)"
+SRV_USER="$(ps -o user= -p "$PID" 2>/dev/null | tr -d ' ' || true)"
+[ -n "$SRV_USER" ] || fail "server process $PID is not running"
+[ "$SRV_USER" = "delegate" ] || fail "server runs as '$SRV_USER', not 'delegate'"
+if ! grep -qzxF "MCP_SECRET=$SECRET" "/proc/$PID/environ" 2>/dev/null; then
+  fail "server process did not receive MCP_SECRET from $ENV_FILE"
+fi
+SRV_CMD="$(ps -o cmd= -p "$PID" 2>/dev/null || true)"
 
 echo
 echo "=== ready ==="
 echo "url:       http://127.0.0.1:$PORT/$SECRET/mcp"
-echo "secret:    $SECRET          (export MCP_SECRET to keep it stable across runs)"
-echo "server:    user=$SRV_USER pid=$(cat "$RUNDIR/server.pid") cmd=$SRV_CMD"
+echo "secret:    $SECRET   (stored in $SECRET_FILE; rotate: sudo bash setup.sh --rotate)"
+echo "server:    user=$SRV_USER pid=$PID cmd=$SRV_CMD"
 echo "log:       $LOGDIR/server.log"
 echo "pid file:  $RUNDIR/server.pid"
 echo
-echo "=== review flow (getting commits back to fallen) ==="
+echo "=== review flow (getting commits back to $INVOKER) ==="
 echo "  sudo -u delegate git -C $REPO bundle create /tmp/delegate-review.bundle --all"
 echo "  git clone /tmp/delegate-review.bundle /tmp/opencode/delegate-review"
 echo "  git -C /tmp/opencode/delegate-review log --oneline   # review, then merge"
 echo
-if [ "$SRV_USER" != "delegate" ]; then
-  echo "!!! server is NOT running as delegate - see $LOGDIR/server.log" >&2
-  exit 1
-fi
-echo "server runs as '$SRV_USER' - worker/acceptance inherit that UID, not fallen's."
+echo "server runs as '$SRV_USER' - worker/acceptance inherit that UID, not $INVOKER's."

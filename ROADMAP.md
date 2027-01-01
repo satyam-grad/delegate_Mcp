@@ -26,9 +26,11 @@ UID nor its environment. The acceptance command should move there too.
 
 **Mitigations until then:**
 
-- `setup.sh` rotates `MCP_SECRET` on every run **unless** it is pre-set in the
-  environment (`MCP_SECRET=... sudo -E bash setup.sh`), which keeps it stable
-  for an already-configured MCP client. Rotate it deliberately when needed.
+- The path secret lives in `/etc/delegate-mcp/secret` (`root:root` 600),
+  created once by `setup.sh` and stable across runs, so an already-configured
+  MCP client keeps working. Rotate it deliberately with
+  `sudo bash setup.sh --rotate`. It is handed to the server through the
+  root-only `/etc/delegate-mcp/server.env`, never on a command line.
 - Keep any tunnel (e.g. cloudflared) short-lived; the path secret is the gate.
 - `/home/delegate` is `700`, so the worker cannot reach `fallen`'s files at
   all — the OS boundary is what actually holds, not the opencode deny rules.
